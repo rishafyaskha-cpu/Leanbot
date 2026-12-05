@@ -1,82 +1,156 @@
 #include <Leanbot.h>
 
-int speedNormal = 1000;
-int speedTurn   = 750;
-char currentDir = 'S';
+int16_t speedNormal = 1000;
+int16_t speedTurn   = 750;
+char    currentDir  = 'S';
 
-bool autoLineMode  = false;
-bool antiCrashMode = true;
+bool    autoLineMode  = false;
+bool    antiCrashMode = true;
 
-const unsigned long DURASI_360_MS = 1450;
-const unsigned int JARAK_AMAN_CM  = 15; // Berhenti jika halangan < 15 cm
+const uint16_t TIMEOUT_SIGNAL_MS = 1500;
+const uint8_t  JARAK_AMAN_CM     = 15;
 
-unsigned long lastCmdTime   = 0;
-unsigned long lastSonarTime = 0;
-unsigned int jarakDepanCm   = 999;
+uint32_t lastCmdTime   = 0;
+uint32_t lastSonarTime = 0;
+uint32_t lastFxTime    = 0;
+uint32_t lastNeonTime  = 0;
+bool     fxToggle      = false;
+
+// Posisi animasi pakai integer skala 0..200 (bebas float agar hemat Flash)
+int16_t  scanPos       = 0;
+int8_t   scanSpeed     = 7;
+
+uint16_t jarakDepanCm  = 999;
+uint8_t  crashHits     = 0;
 
 bool adaHalanganDepan() {
-  return (antiCrashMode && jarakDepanCm > 0 && jarakDepanCm < JARAK_AMAN_CM);
+  return (antiCrashMode && crashHits >= 3);
+}
+
+void setLampu(CRGB warna) {
+  LbRGB.fillColor(warna);
+  LbRGB.show();
+}
+
+// Kuras semua antrean di buffer Serial saat tombol Stop ditekan
+void kurasAntreanSerial() {
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+}
+
+// Efek Standby: 3 lampu tengah sejajar meluncur halus (integer math)
+void jalankanRunningNeon() {
+  const uint8_t ledTengah[3] = {ledA, ledO, ledD};
+
+  LbRGB.fillColor(CRGB::Black);
+
+  for (uint8_t i = 0; i < 3; i++) {
+    int16_t dist = abs(scanPos - (i * 100));
+
+    if (dist < 115) {
+      uint16_t lin    = ((115 - dist) * 255UL) / 115;
+      uint8_t  factor = (lin * lin) >> 8;
+
+      LbRGB[ledTengah[i]] = CRGB(
+        (70UL * factor) >> 8,
+        factor,
+        factor
+      );
+    }
+  }
+
+  LbRGB.show();
+
+  scanPos += scanSpeed;
+  if (scanPos >= 200) {
+    scanPos   = 200;
+    scanSpeed = -abs(scanSpeed);
+  } else if (scanPos <= 0) {
+    scanPos   = 0;
+    scanSpeed = abs(scanSpeed);
+  }
+}
+
+void berhentiStandby() {
+  currentDir = 'S';
+  LbMotion.runLR(0, 0);
+  jalankanRunningNeon();
+}
+
+void berhentiDenganWarna(CRGB warna) {
+  currentDir = 'S';
+  LbMotion.runLR(0, 0);
+  setLampu(warna);
 }
 
 void terapkanGerak() {
-  // Cek langsung pembacaan ultrasonik terbaru sebelum maju
-  if (currentDir == 'F') {
-    jarakDepanCm = Leanbot.pingCm();
-    if (adaHalanganDepan()) {
-      currentDir = 'S';
-      LbMotion.runLR(0, 0);
-      LbRGB.fillColor(CRGB::Red);
-      LbRGB.show();
-      return;
-    }
+  if (currentDir == 'F' && adaHalanganDepan()) {
+    berhentiDenganWarna(CRGB::Red);
+    Leanbot.tone(1800, 120);
+    return;
   }
+
+  fxToggle   = true;
+  lastFxTime = millis();
 
   switch (currentDir) {
     case 'F':
       LbMotion.runLR(speedNormal, speedNormal);
-      LbRGB.fillColor(CRGB::Blue);
+      setLampu(CRGB::White);
       break;
     case 'B':
       LbMotion.runLR(-speedNormal, -speedNormal);
-      LbRGB.fillColor(CRGB::Yellow);
+      setLampu(CRGB::Red);
+      Leanbot.tone(1000, 140);
       break;
     case 'L':
       LbMotion.runLR(-speedTurn, speedTurn);
-      LbRGB.fillColor(CRGB::Cyan);
+      setLampu(CRGB::Yellow);
       break;
     case 'R':
       LbMotion.runLR(speedTurn, -speedTurn);
-      LbRGB.fillColor(CRGB::Cyan);
+      setLampu(CRGB::Yellow);
       break;
     case 'S':
       LbMotion.runLR(0, 0);
-      LbRGB.fillColor(CRGB::Green);
+      jalankanRunningNeon();
       break;
   }
-  LbRGB.show();
 }
 
-void putar360() {
+// Putar 180 derajat presisi (deg < 168) yang tetap bisa dipotong tombol Stop ('S')
+void putar180() {
   autoLineMode = false;
-  LbRGB.fillColor(CRGB::White);
-  LbRGB.show();
-  LbMotion.runLR(900, -900);
-  delay(DURASI_360_MS);
-  currentDir = 'S';
-  terapkanGerak();
+  LbMotion.setZeroOrigin();
+
+  // 1. Putar cepat di awal, lalu pelankan saat mendekati 180 derajat (deselerasi)
+  int16_t deg = 0;
+  while (deg < 168) { // Berhenti 4 derajat lebih awal untuk kompensasi momentum
+    deg = abs(LbMotion.getRotationDeg());
+    int16_t spd = (deg < 168) ? 1500 : 450;
+    LbMotion.runLR(spd, -spd);
+
+    setLampu(((millis() / 90) % 2) ? CRGB::Yellow : CRGB::Black);
+    delay(10);
+  }
+
+  // 2. Rem aktif (hentakan balik singkat) biar langsung berhenti tanpa bablas
+  LbMotion.runLR(-300, 300);
+  delay(25);
+
+  berhentiStandby();
 }
 
 void jalankanLineFollower() {
-  // Jika Anti-Tabrak ON dan ada objek di garis, tahan robot
   if (adaHalanganDepan()) {
     LbMotion.runLR(0, 0);
-    LbRGB.fillColor(CRGB::Red);
-    LbRGB.show();
+    setLampu(CRGB::Red);
     return;
   }
 
-  byte lineVal = LbIRLine.read();
-  int baseSpeed = speedNormal * 0.7;
+  uint8_t lineVal   = LbIRLine.read();
+  int16_t baseSpeed = (speedNormal * 7) / 10;
 
   switch (lineVal) {
     case 0b0110:
@@ -84,45 +158,62 @@ void jalankanLineFollower() {
       break;
     case 0b0100:
     case 0b1100:
-      LbMotion.runLR(baseSpeed * 0.3, baseSpeed);
+      LbMotion.runLR((baseSpeed * 3) / 10, baseSpeed);
       break;
     case 0b1000:
-      LbMotion.runLR(-baseSpeed * 0.4, baseSpeed);
+      LbMotion.runLR(-(baseSpeed * 4) / 10, baseSpeed);
       break;
     case 0b0010:
     case 0b0011:
-      LbMotion.runLR(baseSpeed, baseSpeed * 0.3);
+      LbMotion.runLR(baseSpeed, (baseSpeed * 3) / 10);
       break;
     case 0b0001:
-      LbMotion.runLR(baseSpeed, -baseSpeed * 0.4);
+      LbMotion.runLR(baseSpeed, -(baseSpeed * 4) / 10);
       break;
     case 0b1111:
       LbMotion.runLR(0, 0);
       break;
     default:
-      LbMotion.runLR(baseSpeed * 0.4, baseSpeed * 0.4);
+      LbMotion.runLR((baseSpeed * 4) / 10, (baseSpeed * 4) / 10);
       break;
   }
+}
+
+int16_t bacaAngkaSerial() {
+  int16_t val = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 15) {
+    if (Serial.available() > 0) {
+      char c = Serial.peek();
+      if (c >= '0' && c <= '9') {
+        val = (val * 10) + (Serial.read() - '0');
+        t0 = millis();
+      } else {
+        if (c == '\n' || c == '\r') Serial.read();
+        break;
+      }
+    }
+  }
+  return val;
 }
 
 void setup() {
   Leanbot.begin();
   LbGripper.open();
-  LbRGB.fillColor(CRGB::Green);
-  LbRGB.show();
+  kurasAntreanSerial();
+  jalankanRunningNeon();
 }
 
 void loop() {
-  unsigned long now = millis();
+  uint32_t now = millis();
 
-  // 1. Baca perintah masuk dari Web Controller (BLE)
+  // 1. Baca perintah Web Bluetooth
   if (Serial.available() > 0) {
     char cmd = Serial.read();
     lastCmdTime = now;
 
-    // Ubah kecepatan custom: "V1200\n"
     if (cmd == 'V') {
-      int newSpeed = Serial.parseInt();
+      int16_t newSpeed = bacaAngkaSerial();
       if (newSpeed >= 200 && newSpeed <= 2000) {
         speedNormal = newSpeed;
         speedTurn   = (newSpeed * 3) / 4;
@@ -131,91 +222,95 @@ void loop() {
       return;
     }
 
-    // Toggle Anti-Tabrak: "A1\n" (ON) / "A0\n" (OFF)
     if (cmd == 'A') {
-      int ac = Serial.parseInt();
-      antiCrashMode = (ac == 1);
-      // Jika baru dinyalakan saat sedang maju & ada halangan, langsung rem
+      antiCrashMode = (bacaAngkaSerial() == 1);
+      if (!antiCrashMode) crashHits = 0;
       if (antiCrashMode && currentDir == 'F' && adaHalanganDepan()) {
-        currentDir = 'S';
-        LbMotion.runLR(0, 0);
-        LbRGB.fillColor(CRGB::Red);
-        LbRGB.show();
+        berhentiDenganWarna(CRGB::Red);
       }
       return;
     }
 
-    // Toggle Mode Line Follower: "M1\n" (ON) / "M0\n" (OFF)
     if (cmd == 'M') {
-      int mode = Serial.parseInt();
-      autoLineMode = (mode == 1);
-      currentDir = 'S';
+      autoLineMode = (bacaAngkaSerial() == 1);
+      currentDir   = 'S';
       LbMotion.runLR(0, 0);
-      LbRGB.fillColor(autoLineMode ? CRGB::Purple : CRGB::Green);
-      LbRGB.show();
+      if (autoLineMode) setLampu(CRGB::Purple);
+      else jalankanRunningNeon();
       return;
     }
 
-    // Heartbeat ('H')
-    if (cmd == 'H') {
-      return;
-    }
+    if (cmd == 'H') return;
 
     switch (cmd) {
-      case 'F':
-      case 'B':
-      case 'L':
-      case 'R':
       case 'S':
+        kurasAntreanSerial(); // Tombol Stop langsung bersihkan semua sisa antrean
         autoLineMode = false;
-        currentDir = cmd;
+        berhentiStandby();
+        break;
+      case 'F': case 'B': case 'L': case 'R':
+        autoLineMode = false;
+        currentDir   = cmd;
         terapkanGerak();
         break;
-
       case 'T':
-        putar360();
+        putar180();
         break;
-
       case 'O':
         LbGripper.open();
-        LbRGB.fillColor(CRGB::Magenta);
-        LbRGB.show();
         break;
-
       case 'C':
         LbGripper.close();
-        LbRGB.fillColor(CRGB::Orange);
-        LbRGB.show();
         break;
     }
   }
 
-  // 2. Cek sensor ultrasonik setiap 80 ms & kirim telemetri ke Top Bar UI
-  if (now - lastSonarTime >= 80) {
+  // 2. Animasi Lampu & Suara Truk Mundur
+  if (!autoLineMode) {
+    if (currentDir == 'S' && (now - lastNeonTime >= 20)) {
+      lastNeonTime = now;
+      jalankanRunningNeon();
+    } else if (currentDir == 'B' && (now - lastFxTime >= 320)) {
+      lastFxTime = now;
+      fxToggle   = !fxToggle;
+      if (fxToggle) {
+        setLampu(CRGB::Red);
+        Leanbot.tone(1000, 140);
+      } else {
+        setLampu(CRGB::Black);
+      }
+    } else if ((currentDir == 'L' || currentDir == 'R') && (now - lastFxTime >= 150)) {
+      lastFxTime = now;
+      fxToggle   = !fxToggle;
+      setLampu(fxToggle ? CRGB::Yellow : CRGB::Black);
+    }
+  }
+
+  // 3. Pembacaan Ultrasonik & Telemetri
+  if (now - lastSonarTime >= 120) {
     lastSonarTime = now;
-    jarakDepanCm = Leanbot.pingCm();
+    jarakDepanCm  = Leanbot.pingCm();
+
+    if (jarakDepanCm > 0 && jarakDepanCm < JARAK_AMAN_CM) {
+      if (crashHits < 5) crashHits++;
+    } else {
+      crashHits = 0;
+    }
 
     Serial.print('D');
     Serial.println(jarakDepanCm);
 
-    // Pengereman otomatis real-time saat melaju maju mendekati objek (< 15 cm)
     if (!autoLineMode && currentDir == 'F' && adaHalanganDepan()) {
-      currentDir = 'S';
-      LbMotion.runLR(0, 0);
-      LbRGB.fillColor(CRGB::Red);
-      LbRGB.show();
+      berhentiDenganWarna(CRGB::Red);
+      Leanbot.tone(1800, 120);
     }
   }
 
-  // 3. Jalankan Line Follower jika aktif
+  // 4. Line Follower / Failsafe Timeout
   if (autoLineMode) {
     jalankanLineFollower();
-  }
-  // 4. Failsafe Auto-Stop jika sinyal BLE terputus (> 700 ms tanpa heartbeat)
-  else if (currentDir != 'S' && (now - lastCmdTime > 700)) {
-    currentDir = 'S';
-    LbMotion.runLR(0, 0);
-    LbRGB.fillColor(CRGB::Red);
-    LbRGB.show();
+  } else if (currentDir != 'S' && (now - lastCmdTime > TIMEOUT_SIGNAL_MS)) {
+    kurasAntreanSerial();
+    berhentiStandby();
   }
 }
